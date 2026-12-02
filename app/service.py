@@ -163,6 +163,11 @@ def create_trial(conn):
         "budget_cents": plan.budget,
         "residual_cents": plan.residual_value,
         "gap_before_cents": plan.gap_before,
+        "groups": [
+            {"codes": stat.codes, "lot_value": stat.lot_value,
+             "candidates": stat.candidates}
+            for stat in plan.groups
+        ],
         "status": "PENDING",
         "created_at": created,
     }

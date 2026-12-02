@@ -75,7 +75,7 @@
 
   <section class="trialbox">
     <h2>补仓试算</h2>
-    <p class="hint">用「可用现金」作为预算，在每只股票每批 8 手上限内，找出让补仓后各股缺口市值平方和最小的手数清单。试算不锁款。</p>
+    <p class="hint">用「可用现金」作为预算，在每只股票每批 8 手上限内，找出让补仓后各股缺口市值平方和最小的手数清单。每手金额（股价 × 每手股数）相同的股票合并成组，按合计手数缩减搜索，逐股清单与逐股枚举完全一致。试算不锁款。</p>
     <form method="post" action="{{ url_for('trial') }}">
       <button type="submit" class="primary">计算最优清单</button>
     </form>
@@ -104,6 +104,19 @@
         <li>补仓前缺口平方和：{{ trial.gap_before_cents }}（分²）</li>
         <li>补仓后缺口平方和：{{ trial.residual_cents }}（分²）</li>
       </ul>
+      <h4>同额分组 <span class="muted">（每手金额相同的股票合并搜索，每组按合计手数生成候选）</span></h4>
+      <table class="grid small">
+        <thead><tr><th class="num">每手金额</th><th>组内股票</th><th class="num">参加全篮子比较的候选数</th></tr></thead>
+        <tbody>
+        {% for g in trial.groups %}
+        <tr>
+          <td class="num">{{ money(g.lot_value) }} 元</td>
+          <td>{% for code in g.codes %}<code>{{ code }}</code>{{ '、' if not loop.last }}{% endfor %}</td>
+          <td class="num">{{ g.candidates }}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
       <form method="post" action="{{ url_for('issue') }}"
             onsubmit="return confirm('确认发单会立即锁定款项。继续？');">
         <input type="hidden" name="token" value="{{ trial.token }}">

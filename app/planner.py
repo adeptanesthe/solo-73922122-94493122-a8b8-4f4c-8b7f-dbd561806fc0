@@ -4,6 +4,14 @@ Money is always an integer number of cents; share counts are integers.
 The search is exact (meet in the middle): for every candidate list of lots
 it minimises ``sum(max(0, target - projected - lots*lot_size)^2 * price^2)``
 over the stocks, subject to an integer-cent cash budget.
+
+Stocks whose lot costs the same money (``price * lot_size``) are merged into
+one group: the basket-wide search then compares a single candidate per
+affordable group total instead of every per-stock split, which shrinks the
+search without changing the result.  Inside a group the best split of each
+total is found by a small dynamic program; ties keep the lexicographically
+smallest lot vector in basket order, exactly as the flat search did, so the
+returned per-stock list is identical to enumerating every split.
 """
 
 from __future__ import annotations
@@ -29,12 +37,22 @@ class StockSpec:
 
 
 @dataclass(frozen=True)
+class GroupStat:
+    """One equal-lot-cost group as seen by the basket-wide search."""
+
+    codes: tuple         # member stock codes in basket order
+    lot_value: int       # cents one lot of any member costs (price * lot_size)
+    candidates: int      # affordable totals offered to the basket search
+
+
+@dataclass(frozen=True)
 class PlanResult:
     lots: tuple[int, ...]        # one entry per stock, same order as input
     budget: int                  # cents available for the plan
     cost: int                    # cents the plan will spend
     residual_value: int          # squared money gap left after the plan
     gap_before: int              # squared money gap before the plan
+    groups: tuple = ()           # GroupStat entries, in first-appearance order
 
 
 def validate_stock(code, held, target, lot_size, price):
@@ -76,12 +94,69 @@ def _cost(stocks, lots):
     return sum(spec.lot_size * spec.price * count for spec, count in zip(stocks, lots))
 
 
+def _group_options(stocks, indices, budget, weights):
+    """One candidate per affordable total lot count for a same-cost group.
+
+    Every member lot costs the same ``c`` cents, so a total of ``t`` lots
+    always costs ``t * c`` and only the split matters.  A suffix dynamic
+    program gives, for each total, the smallest squared money gap; the split
+    is then reconstructed as the lexicographically smallest lot vector (in
+    basket order) reaching it, which is all the global tie-break needs.
+    Totals costing more than ``budget`` are never buyable and are skipped.
+    """
+    c = stocks[indices[0]].lot_size * stocks[indices[0]].price
+    gaps = [(stocks[i].target - stocks[i].held) * stocks[i].price for i in indices]
+    caps = [stocks[i].max_lots for i in indices]
+    k = len(indices)
+    total = sum(caps)
+
+    # suf[p][t]: smallest squared-gap sum using stocks p..k-1 with exactly
+    # t lots; None when t exceeds their combined caps.  Within the caps a
+    # residual gap stays non-negative, so the money gap after v lots is
+    # exactly ``gap - c * v``.
+    suf = [[None] * (total + 1) for _ in range(k + 1)]
+    suf[k][0] = 0
+    for p in range(k - 1, -1, -1):
+        gap = gaps[p]
+        for t in range(total + 1):
+            best = None
+            for v in range(min(caps[p], t) + 1):
+                rest = suf[p + 1][t - v]
+                if rest is None:
+                    continue
+                value = (gap - c * v) ** 2 + rest
+                if best is None or value < best:
+                    best = value
+            suf[p][t] = best
+
+    options = []
+    for t in range(min(total, budget // c) + 1):
+        obj = suf[0][t]
+        # Reconstruct the lexicographically smallest split: each stock in
+        # turn takes the fewest lots that still allows an optimal rest.
+        code = 0
+        remaining = t
+        for p in range(k):
+            gap = gaps[p]
+            for v in range(min(caps[p], remaining) + 1):
+                rest = suf[p + 1][remaining - v]
+                if rest is not None and (gap - c * v) ** 2 + rest == obj:
+                    code += v * weights[indices[p]]
+                    obj = rest
+                    remaining -= v
+                    break
+        options.append((t * c, suf[0][t], code))
+    return options
+
+
 def search_lots(stocks, budget):
     """Find the lot list minimising the squared money gap within ``budget``.
 
     ``max_lots`` must already respect the 8-lot ceiling and the target.
     Ties prefer the cheaper list, then the lexicographically smaller lot
     vector in the input stock order; the result is therefore deterministic.
+    Stocks with the same per-lot cost are searched as one group (one
+    candidate per group total); the per-stock answer is unchanged.
     """
     if not isinstance(budget, int) or isinstance(budget, bool) or budget < 0:
         raise Reject("预算必须是非负整数分")
@@ -93,17 +168,31 @@ def search_lots(stocks, budget):
         if s.held + s.max_lots * s.lot_size > s.target:
             raise Reject(f"{s.code}: 手数上限会超过目标股数")
 
-    opts = []
-    for s in stocks:
-        rows = []
-        for lots in range(s.max_lots + 1):
-            remaining = s.target - s.held - lots * s.lot_size
-            gap_value = max(0, remaining) * s.price
-            rows.append((lots, lots * s.lot_size * s.price, gap_value * gap_value))
-        opts.append(rows)
-
     n = len(stocks)
-    order = sorted(range(n), key=lambda i: (len(opts[i]), i), reverse=True)
+    # Lot values are 0..8, so one decimal digit per stock.  Each stock keeps
+    # the digit position of its original index, which makes the numeric code
+    # order equal to lexicographic order of the lot vector by stock order.
+    weights = [10 ** (n - 1 - i) for i in range(n)]
+
+    # Merge stocks whose lot costs the same money (price * lot_size) into
+    # groups, in first-appearance order so the report is deterministic.
+    by_value = {}
+    for i, s in enumerate(stocks):
+        by_value.setdefault(s.lot_size * s.price, []).append(i)
+
+    opts = []
+    stats = []
+    for indices in by_value.values():
+        options = _group_options(stocks, indices, budget, weights)
+        opts.append(options)
+        stats.append(GroupStat(
+            tuple(stocks[i].code for i in indices),
+            stocks[indices[0]].lot_size * stocks[indices[0]].price,
+            len(options),
+        ))
+
+    g = len(opts)
+    order = sorted(range(g), key=lambda i: (len(opts[i]), i), reverse=True)
     group_a, group_b = [], []
     size_a = size_b = 1
     for i in order:
@@ -118,11 +207,6 @@ def search_lots(stocks, budget):
     group_a.sort()
     group_b.sort()
 
-    # Lot values are 0..8, so one decimal digit per stock.  Each stock keeps
-    # the digit position of its original index, which makes the numeric code
-    # order equal to lexicographic order of the lot vector by stock order.
-    weights = [10 ** (n - 1 - i) for i in range(n)]
-
     def enumerate_group(group):
         out = []
         m = len(group)
@@ -131,10 +215,8 @@ def search_lots(stocks, budget):
             if k == m:
                 out.append((cost, objective, code))
                 return
-            pos = group[k]
-            weight = weights[pos]
-            for lots, cost_i, obj_i in opts[pos]:
-                walk(k + 1, cost + cost_i, objective + obj_i, code + lots * weight)
+            for cost_i, obj_i, code_i in opts[group[k]]:
+                walk(k + 1, cost + cost_i, objective + obj_i, code + code_i)
 
         walk(0, 0, 0, 0)
         return out
@@ -173,13 +255,14 @@ def search_lots(stocks, budget):
     if chosen is None:
         lots = tuple(0 for _ in stocks)
         return PlanResult(lots, budget, 0, _objective(stocks, lots),
-                          _objective(stocks, lots))
+                          _objective(stocks, lots), tuple(stats))
 
     _, cost, code = chosen
     lots = tuple((code // weights[i]) % 10 for i in range(n))
     assert cost == _cost(stocks, lots), "搜索成本与清单不一致"
     return PlanResult(lots, budget, cost, _objective(stocks, lots),
-                      _objective(stocks, tuple(0 for _ in stocks)))
+                      _objective(stocks, tuple(0 for _ in stocks)),
+                      tuple(stats))
 
 
 def build_plan(stocks, cash, locked):
@@ -188,5 +271,3 @@ def build_plan(stocks, cash, locked):
     if budget < 0:
         raise Reject("账上现金低于余单锁款，预算为负")
     return search_lots(stocks, budget)
-
-

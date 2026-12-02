@@ -35,8 +35,8 @@ def expected_plan(before, budget):
             row["code"], held, row["target"], row["lot_size"], row["price_cents"],
             max_lots_for(held, row["target"], row["lot_size"]),
         ))
-    from app.planner import search_lots
-    plan = search_lots(specs, budget)
+    from oracle import reference_search_lots
+    plan = reference_search_lots(specs, budget)
     return {s.code: lots for s, lots in zip(specs, plan.lots) if lots}, plan
 
 
@@ -47,6 +47,47 @@ def test_seed_state(client):
     assert s["available"] == 12_000_000
     assert len(s["stocks"]) == 12
     assert s["orders"] == []
+
+
+def test_seed_contains_equal_lot_value_groups(client):
+    s = state(client)
+    by_value = {}
+    for r in s["stocks"]:
+        by_value.setdefault(r["lot_size"] * r["price_cents"], []).append(r["code"])
+    groups = {tuple(codes) for codes in by_value.values() if len(codes) > 1}
+    # 每手 235.00 元：两只 100 股/手 @ 2.35 元，一只 50 股/手 @ 4.70 元
+    assert ("510300", "510500", "159915") in groups
+    # 每手 684.00 元：100 股/手 @ 6.84 元 与 200 股/手 @ 3.42 元
+    assert ("512690", "516160") in groups
+
+
+def group_rows(page):
+    """Parse the per-group candidate table from a trial page."""
+    rows = re.findall(
+        r'<td class="num">([\d.]+) 元</td>\s*<td>(.*?)</td>\s*'
+        r'<td class="num">(\d+)</td>',
+        page, re.S,
+    )
+    out = {}
+    for lot_value, codes_html, candidates in rows:
+        codes = tuple(re.findall(r"<code>(\w+)</code>", codes_html))
+        out[codes] = (lot_value, int(candidates))
+    return out
+
+
+def test_trial_page_shows_group_candidate_counts(client):
+    resp = client.post("/trial")
+    assert resp.status_code == 200
+    page = resp.data.decode()
+    assert "参加全篮子比较的候选数" in page
+    rows = group_rows(page)
+    # 同额组按合计手数出候选：8+8+8=24 手 → 25 个候选；4+1=5 手 → 6 个候选。
+    assert rows[("510300", "510500", "159915")] == ("235.00", 25)
+    assert rows[("512690", "516160")] == ("684.00", 6)
+    # 单股组照常每股 0..上限 手。
+    assert rows[("513100",)] == ("10850.00", 9)
+    assert rows[("511010",)] == ("15200.00", 1)
+    assert len(rows) == 9
 
 
 def test_trial_does_not_lock_and_matches_exact_optimum(client):
@@ -234,6 +275,48 @@ def test_same_list_from_new_trial_is_not_issued_twice(client):
     after = state(client)
     assert after["locked"] == 0
     assert after["available"] == 12_000_000
+
+
+def stored_lots(client, token):
+    from app import db as dbmod
+
+    conn = dbmod.connect(client.application.config["DB_PATH"])
+    try:
+        row = conn.execute("SELECT lots_json FROM trials WHERE token = ?",
+                           (token,)).fetchone()
+        return json.loads(row["lots_json"])
+    finally:
+        conn.close()
+
+
+def test_retrial_after_full_cancel_gives_same_list_and_still_dedupes(client):
+    """撤单把可用现金和预计持股恢复原值后，再试算必须给出同一份逐股清单，
+    而这份清单确认时仍按「同一清单最多发一次」拒绝。"""
+    token1 = trial_token(client.post("/trial"))
+    lots1 = stored_lots(client, token1)
+    assert lots1, "内置样例应当给出非空清单"
+    assert client.post("/issue", data={"token": token1}).status_code == 302
+    s = state(client)
+    assert s["locked"] > 0
+
+    # 撤掉全部余单：可用现金与预计持股都回到试算前的值。
+    for order in s["orders"]:
+        client.post("/cancel", data={"order_id": order["id"]})
+    back = state(client)
+    assert back["available"] == 12_000_000
+    assert back["locked"] == 0
+    assert all(r["pending_lots"] == 0 for r in back["stocks"])
+
+    token2 = trial_token(client.post("/trial"))
+    assert stored_lots(client, token2) == lots1, "同样的账面必须给出同一份逐股清单"
+
+    resp = client.post("/issue", data={"token": token2})
+    assert resp.status_code == 409
+    assert "最多发一次" in resp.data.decode()
+    after = state(client)
+    assert after["locked"] == 0
+    assert after["available"] == 12_000_000
+    assert after["orders"] == back["orders"]
 
 
 def test_accounting_identity_holds_after_mixed_actions(client):

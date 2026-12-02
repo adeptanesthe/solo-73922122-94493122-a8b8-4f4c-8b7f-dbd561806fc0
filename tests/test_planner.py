@@ -1,6 +1,5 @@
 """Exactness and edge-case tests for the lot search."""
 
-import itertools
 import random
 
 import pytest
@@ -12,24 +11,7 @@ from app.planner import (
     max_lots_for,
     search_lots,
 )
-
-
-def brute_force(specs, budget):
-    best = None
-    for combo in itertools.product(*[range(s.max_lots + 1) for s in specs]):
-        cost = sum(s.lot_size * s.price * c for s, c in zip(specs, combo))
-        if cost > budget:
-            continue
-        obj = sum(
-            (max(0, s.target - s.held - c * s.lot_size) * s.price) ** 2
-            for s, c in zip(specs, combo)
-        )
-        key = (obj, cost, combo)
-        if best is None or key < best:
-            best = key
-    if best is None:
-        return None
-    return {"objective": best[0], "cost": best[1], "lots": best[2]}
+from oracle import brute_force, reference_search_lots
 
 
 def as_specs(rows):
@@ -148,3 +130,127 @@ def test_twelve_stock_worst_case_is_fast():
     result = search_lots(specs, 10**12)
     assert time.time() - started < 30
     assert result.lots == (8,) * 12
+
+
+def random_shared_value_specs(rng, n):
+    """Random specs whose per-lot costs come from a small pool, so the
+    equal-cost grouping actually kicks in (with mixed lot sizes)."""
+    pool = [7_000, 10_000, 23_500]
+    rows = []
+    for i in range(n):
+        value = rng.choice(pool)
+        divisors = [d for d in (1, 5, 10, 25, 50, 100, 200) if value % d == 0]
+        lot = rng.choice(divisors)
+        price = value // lot
+        held = rng.randint(0, 2000)
+        target = held + rng.randint(0, 1200)
+        rows.append((f"S{i}", held, target, lot, price))
+    return as_specs(rows)
+
+
+def assert_same_plan(specs, budget):
+    grouped = search_lots(specs, budget)
+    flat = reference_search_lots(specs, budget)
+    assert grouped.lots == flat.lots
+    assert grouped.cost == flat.cost
+    assert grouped.residual_value == flat.residual_value
+    assert grouped.gap_before == flat.gap_before
+    return grouped
+
+
+def test_grouped_search_matches_flat_reference_random():
+    rng = random.Random(20261202)
+    for _ in range(60):
+        specs = random_shared_value_specs(rng, rng.randint(1, 8))
+        budget = rng.choice([0, rng.randint(0, 100_000), rng.randint(0, 8_000_000)])
+        assert_same_plan(specs, budget)
+
+
+def test_grouped_search_matches_flat_reference_twelve_stocks():
+    rng = random.Random(20261203)
+    for _ in range(3):
+        specs = random_shared_value_specs(rng, 12)
+        budget = rng.randint(0, 8_000_000)
+        assert_same_plan(specs, budget)
+
+
+def test_grouped_search_matches_brute_force_random():
+    rng = random.Random(20261204)
+    for _ in range(40):
+        specs = random_shared_value_specs(rng, rng.randint(1, 5))
+        budget = rng.choice([0, rng.randint(0, 200_000), rng.randint(0, 3_000_000)])
+        result = search_lots(specs, budget)
+        expected = brute_force(specs, budget)
+        check_plan(specs, budget, result)
+        assert expected is not None
+        assert result.residual_value == expected["objective"]
+        assert result.cost == expected["cost"]
+        assert tuple(result.lots) == expected["lots"]
+
+
+def test_group_stats_report_candidates_per_group():
+    specs = [
+        StockSpec("A", 0, 800, 100, 235, 8),   # 235.00 元/手 ┐ 同额组
+        StockSpec("B", 0, 400, 50, 470, 8),    # 235.00 元/手 ┘ 每手股数不同
+        StockSpec("C", 0, 300, 100, 100, 3),   # 100.00 元/手，自成一组
+    ]
+    result = search_lots(specs, 10**9)
+    assert [(g.codes, g.lot_value, g.candidates) for g in result.groups] == [
+        (("A", "B"), 23_500, 17),   # 合计 0..16 手，每个总手数一个候选
+        (("C",), 10_000, 4),        # 0..3 手
+    ]
+    # 预算只够每组更少的总手数时，候选数随之缩减。
+    result = search_lots(specs, 25_000)
+    assert [(g.codes, g.candidates) for g in result.groups] == [
+        (("A", "B"), 2),            # 预算只够 0..1 手（2×23500 > 25000）
+        (("C",), 3),                # 0..2 手
+    ]
+
+
+def test_group_tie_break_keeps_flat_lexicographic_rule():
+    # 三只每手金额相同的股票：2 手的各种分法同分，取手数向量字典序最小。
+    specs = as_specs([("A", 0, 100, 100, 100),
+                      ("B", 0, 100, 100, 100),
+                      ("C", 0, 100, 100, 100)])
+    result = search_lots(specs, 20_000)
+    assert result.lots == (0, 1, 1)
+    assert result.cost == 20_000
+    assert result.residual_value == 10_000**2
+    assert len(result.groups) == 1
+    assert result.groups[0].candidates == 3   # 合计 0、1、2 手
+
+
+def test_same_lot_value_with_different_lot_sizes_groups_together():
+    specs = as_specs([
+        ("A", 0, 200, 100, 235),   # 235.00 元/手，缺口 470.00 元
+        ("B", 0, 50, 50, 470),     # 235.00 元/手，缺口 235.00 元
+    ])
+    result = search_lots(specs, 23_500)
+    # 一手花 235.00 元；A 的缺口更深，这一手给 A。
+    assert result.lots == (1, 0)
+    assert result.cost == 23_500
+    assert result.residual_value == 2 * 23_500**2
+    assert [(g.codes, g.lot_value, g.candidates) for g in result.groups] == [
+        (("A", "B"), 23_500, 2),
+    ]
+
+
+def test_grouping_does_not_change_seeded_style_basket():
+    # 与内置样例同结构（两个同额组 + 若干单股组），对拍平铺搜索。
+    specs = as_specs([
+        ("510300", 2000, 3000, 100, 235),
+        ("510500", 1000, 1800, 100, 235),
+        ("159915", 500, 1200, 50, 470),
+        ("512880", 0, 600, 100, 308),
+        ("515180", 300, 800, 100, 1275),
+        ("512690", 200, 600, 100, 684),
+        ("516160", 100, 400, 200, 342),
+        ("159949", 1000, 1200, 100, 2730),
+        ("512480", 900, 1000, 100, 990),
+        ("513100", 0, 1200, 100, 10850),
+        ("511010", 500, 500, 100, 15200),
+        ("512170", 100, 1000, 100, 3380),
+    ])
+    result = assert_same_plan(specs, 12_000_000)
+    assert [g.candidates for g in result.groups] == [25, 7, 6, 6, 3, 2, 9, 1, 9]
+    assert sum(g.candidates for g in result.groups) < 9 ** 12
